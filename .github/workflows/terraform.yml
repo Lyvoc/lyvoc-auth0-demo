@@ -1,0 +1,169 @@
+# Terraform of the demo tenant (terraform/): a plan on every pull request and
+# push to main touching terraform/, an apply on a manual run only, once
+# approved in the GitHub environment.
+#
+# - State: S3 (terraform/versions.tf), one workspace per customer
+#   (terraform/customers/<customer>.tfvars).
+# - AWS through GitHub OIDC (no access key): the role in the environment
+#   variable AWS_ROLE_ARN may only be used by this repository's environments.
+# - Auth0 through the Terraform machine-to-machine application.
+# - Two GitHub environments per tenant, with the same variables and secrets
+#   (terraform/README.md): demo-lyvoc-plan (plans, no review) and demo-lyvoc
+#   (apply, required reviewers, branch main only).
+#
+# The apply job plans again and applies that plan: the approver reads the
+# plan job's output first (same commit, so the same plan unless the tenant
+# changed in between).
+#
+# The repository is public, so are its logs: the plan's and apply's details
+# (emails, IDs, outputs) are only printed when the repository is private.
+# Otherwise the log lists the resources that change, without their values,
+# and the details come from a local plan. The secrets are masked by GitHub
+# in any case.
+name: Terraform
+
+on:
+  pull_request:
+    paths: [terraform/**, .github/workflows/terraform.yml]
+  push:
+    branches: [main]
+    paths: [terraform/**, .github/workflows/terraform.yml]
+  workflow_dispatch:
+    inputs:
+      customer:
+        description: Customer (terraform/customers/<customer>.tfvars, workspace of the same name)
+        type: choice
+        options: [acme, fluidra]
+      apply:
+        description: Apply the plan (once approved in the demo-lyvoc environment)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write # OIDC token for AWS
+
+env:
+  TERRAFORM_VERSION: 1.17.1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  PRIVATE_REPOSITORY: ${{ github.event.repository.private }}
+
+jobs:
+  plan:
+    # Pull requests from forks get neither the secrets nor the AWS role
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: demo-lyvoc-plan
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Manual run: the chosen customer; otherwise the customers applied on
+        # the tenant (repository variable TF_CUSTOMERS, JSON list)
+        customer: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.customer)) || fromJSON(vars.TF_CUSTOMERS || '["acme"]') }}
+    concurrency:
+      group: terraform-${{ matrix.customer }}
+      cancel-in-progress: false
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      CUSTOMER: ${{ matrix.customer }}
+      AUTH0_DOMAIN: ${{ vars.AUTH0_DOMAIN }}
+      AUTH0_CLIENT_ID: ${{ vars.AUTH0_CLIENT_ID }}
+      AUTH0_CLIENT_SECRET: ${{ secrets.AUTH0_CLIENT_SECRET }}
+      TF_VAR_test_users_email_template: ${{ secrets.TEST_USERS_EMAIL_TEMPLATE }}
+      TF_VAR_test_users_password: ${{ secrets.TEST_USERS_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Format
+        run: terraform fmt -check -recursive
+
+      - name: Init
+        run: |
+          terraform init
+          terraform workspace select -or-create "$CUSTOMER"
+
+      - name: Validate
+        run: terraform validate -no-color
+
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -var-file="customers/$CUSTOMER.tfvars" -out=plan.tfplan > plan.txt 2>&1
+          code=$?
+          set -e
+          ../.github/scripts/terraform-log.sh plan plan.txt
+          [ "$code" -eq 1 ] && exit 1
+          echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.apply && needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    # Required reviewers: the run waits here for approval
+    environment: demo-lyvoc
+    timeout-minutes: 30
+    concurrency:
+      group: terraform-${{ inputs.customer }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      CUSTOMER: ${{ inputs.customer }}
+      AUTH0_DOMAIN: ${{ vars.AUTH0_DOMAIN }}
+      AUTH0_CLIENT_ID: ${{ vars.AUTH0_CLIENT_ID }}
+      AUTH0_CLIENT_SECRET: ${{ secrets.AUTH0_CLIENT_SECRET }}
+      TF_VAR_test_users_email_template: ${{ secrets.TEST_USERS_EMAIL_TEMPLATE }}
+      TF_VAR_test_users_password: ${{ secrets.TEST_USERS_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Init
+        run: |
+          terraform init
+          terraform workspace select "$CUSTOMER"
+
+      - name: Plan
+        run: |
+          set +e
+          terraform plan -no-color -var-file="customers/$CUSTOMER.tfvars" -out=plan.tfplan > plan.txt 2>&1
+          code=$?
+          set -e
+          ../.github/scripts/terraform-log.sh plan plan.txt
+          exit "$code"
+
+      - name: Apply
+        run: |
+          set +e
+          terraform apply -no-color plan.tfplan > apply.txt 2>&1
+          code=$?
+          set -e
+          ../.github/scripts/terraform-log.sh apply apply.txt
+          exit "$code"

@@ -40,7 +40,8 @@ On an organization login Auth0 only puts the organization's roles in the token: 
 
 ## Prerequisites
 
-- Terraform >= 1.9 and Python 3 (account linking script, standard library only).
+- Terraform >= 1.10 (state lock file in S3) and Python 3 (account linking script, standard library only).
+- AWS access to the state bucket (`lyvoc-auth0-demo-tfstate-521436693723`, account sandbox, eu-north-1): `aws sso login --profile lyvoc`, then `export AWS_PROFILE=lyvoc` (or in `.env.<tenant>`). See [State](#state).
 - The organization roles `member` and `admin` on the tenant (the Admin UI's roles, shared by every customer).
 - A machine-to-machine application on the tenant, authorized on the **Auth0 Management API** with all its permissions (Dashboard > Applications > Create Application > Machine to Machine). Its credentials go in `terraform/.env.<tenant>` (git-ignored), never in the repository:
 
@@ -64,8 +65,11 @@ On an organization login Auth0 only puts the organization's roles in the token: 
 
 One customer = one file in `customers/` + one workspace named after its `slug` (a guard stops a plan run in another customer's workspace).
 
+Usually through the [GitHub pipeline](#github-pipeline); locally (same state, in S3):
+
 ```bash
 cd terraform
+aws sso login --profile lyvoc && export AWS_PROFILE=lyvoc   # state in S3
 source .env.<tenant>
 terraform init
 
@@ -128,4 +132,39 @@ The portal follows the customer without code change:
 
 ## State
 
-Local for now (`terraform.tfstate.d/<workspace>/`, git-ignored): it holds the client secrets and the test password, keep it on your machine. It moves to S3 with the GitHub pipeline.
+In S3 (`terraform/versions.tf`): bucket `lyvoc-auth0-demo-tfstate-521436693723` (AWS account sandbox `521436693723`, eu-north-1), one state per workspace (`customers/<workspace>/terraform.tfstate`). The bucket is versioned (an earlier state can be restored from its versions), encrypted, its public access blocked: the state holds the client secrets and the test password. A lock file next to the state (`use_lockfile`) stops two runs from writing it at the same time; a run killed in the middle can leave it behind: `terraform force-unlock <lock id>` (the ID is in the error message), once sure nothing runs.
+
+Shared by the pipeline and every local run: whoever runs Terraform locally needs AWS access to the bucket (`aws sso login --profile lyvoc`, permission set AdministratorAccess or a policy on the bucket).
+
+Moving a local state to S3 (done once, `terraform.tfstate.d/` before the S3 backend): `terraform init -migrate-state` (it offers to copy every workspace), then `terraform plan` must show "No changes" in each workspace. The local `terraform.tfstate.d/` can then be deleted.
+
+## GitHub pipeline
+
+`.github/workflows/terraform.yml`:
+
+| Event | What runs |
+|---|---|
+| Pull request or push to `main` touching `terraform/` | Format, validate and plan of the customers applied on the tenant (repository variable `TF_CUSTOMERS`, JSON list, default `["acme"]`). Nothing is changed |
+| Manual run (Actions > Terraform > Run workflow): customer, "apply" unchecked | Plan of that customer |
+| Manual run, "apply" checked | Plan, then, if it has changes, the apply job waits for approval (environment `demo-lyvoc`), plans again and applies |
+
+Before approving, read the plan job's output. The repository is public, so are its logs: they only list the resources that change, never their values (emails, IDs, outputs); for the details, run the plan locally. Secrets are masked by GitHub in any case.
+
+Configuration (one pair of environments per tenant; a new tenant: a new pair, its names in the workflow):
+
+- AWS: an IAM role `github-actions-auth0-demo-terraform` (web identity `token.actions.githubusercontent.com`, audience `sts.amazonaws.com`) whose trust policy only lets `repo:Lyvoc/lyvoc-auth0-demo:environment:demo-lyvoc` and `…:environment:demo-lyvoc-plan` use it, with an inline policy: `s3:ListBucket` on the bucket, `s3:GetObject` / `PutObject` / `DeleteObject` on its objects.
+- GitHub (Settings > Environments), two environments with the same variables and secrets:
+  - `demo-lyvoc-plan`: plans, no review, every branch;
+  - `demo-lyvoc`: apply, **required reviewers**, branch `main` only.
+
+  | Name | Kind | Value |
+  |---|---|---|
+  | `AWS_ROLE_ARN` | variable | `arn:aws:iam::521436693723:role/github-actions-auth0-demo-terraform` |
+  | `AWS_REGION` | variable | `eu-north-1` |
+  | `AUTH0_DOMAIN` | variable | the tenant's domain |
+  | `AUTH0_CLIENT_ID` | variable | the Terraform M2M application |
+  | `AUTH0_CLIENT_SECRET` | secret | its secret |
+  | `TEST_USERS_EMAIL_TEMPLATE` | secret | `TF_VAR_test_users_email_template` of `.env.<tenant>` |
+  | `TEST_USERS_PASSWORD` | secret | `TF_VAR_test_users_password` of `.env.<tenant>` (set it: a generated password would not be masked in the logs) |
+
+After an apply, `npm run config` (locally, with AWS access) writes the portal's configuration from the new outputs.

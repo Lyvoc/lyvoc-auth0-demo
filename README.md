@@ -19,6 +19,7 @@ A reusable Auth0 demo, branded for each prospect in a few minutes: a demo portal
 | `spa/` | The demo portal, a single-page application (Vite, React, Auth0 SPA SDK), configured by `spa/src/config/demo.json` (generated, git-ignored) |
 | `web-app/` | The web application of the single sign-on demo (Express, `express-openid-connect`), configured by `web-app/.env` (generated, git-ignored) |
 | `scripts/config.mjs` | `npm run config`: writes both configurations from Terraform's outputs |
+| `.github/workflows/terraform.yml` | Terraform pipeline: plans on pull requests and pushes to `main`, apply on a manual run once approved (see [terraform/README.md](terraform/README.md#github-pipeline)) |
 | `package.json` | Repository-level commands only (`npm run setup`, `config`, `dev`, `web`, `build`); each application has its own dependencies |
 | [`dae-hooks/`](dae-hooks/README.md) | Hooks of the Delegated Administration extension: delegated admins manage the users of their organizations |
 | [`docs/scenarios.md`](docs/scenarios.md) | The demo scenarios |
@@ -31,6 +32,7 @@ Prerequisites (Terraform, credentials file, settings of the shared tenant): see 
 
 ```bash
 cd terraform
+aws sso login --profile lyvoc && export AWS_PROFILE=lyvoc   # Terraform state, in S3
 source .env.<tenant>                                   # Terraform credentials, git-ignored
 cp customers/acme.tfvars customers/<prospect>.tfvars   # name, logo, colors, organizations, test accounts
 terraform init
